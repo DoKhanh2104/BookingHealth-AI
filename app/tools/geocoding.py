@@ -1,7 +1,3 @@
-"""
-Tool: Geocoding — chuyển đổi địa chỉ sang toạ độ GPS (Nominatim / OpenStreetMap).
-Không cần API key, hoàn toàn miễn phí.
-"""
 from langchain_core.tools import tool
 import json
 import urllib.request
@@ -11,9 +7,6 @@ import urllib.parse
 @tool
 def geocode_address(address: str) -> str:
     """
-    Chuyển đổi địa chỉ (text) thành toạ độ GPS (latitude, longitude).
-    Dùng để tìm phòng khám gần vị trí bệnh nhân khi họ cung cấp địa chỉ thay vì toạ độ.
-
     Args:
         address: Địa chỉ cần tra cứu, VD: '27 Sơn Thuỷ 2, Ngũ Hành Sơn, Đà Nẵng'.
                  Nên thêm 'Đà Nẵng' hoặc thành phố để kết quả chính xác hơn.

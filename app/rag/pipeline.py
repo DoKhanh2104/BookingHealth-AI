@@ -7,7 +7,9 @@ Logic fallback:
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
 import time
 import threading
 from datetime import datetime
@@ -20,8 +22,10 @@ from langgraph.prebuilt import create_react_agent
 from app.config import get_settings
 from app.tools import ALL_TOOLS
 from app.rag.prompt_templates import SYSTEM_PROMPT, SYMPTOM_SPECIALTY_MAP
-from app.services.intent_classifier import classify, Intent
+from app.services.intent_classifier import classify, classify_with_context, Intent
 from app.services.direct_handler import handle_direct
+from app.services.screening_log import log_screening
+from app.services.few_shot import get_few_shot_section
 
 log = logging.getLogger(__name__)
 settings = get_settings()
@@ -39,6 +43,70 @@ def _is_quota_error(error: Exception) -> bool:
     """Kiểm tra xem error có phải quota/rate-limit không."""
     err_str = str(error).lower()
     return any(kw.lower() in err_str for kw in _QUOTA_KEYWORDS)
+
+
+def _extract_doctors(messages: list) -> list:
+    """Quét các message (đặc biệt là tool output JSON) để gom danh sách bác sĩ {id, name, specialty}.
+
+    Dùng cho nút "Xem chi tiết" ở frontend. Tự loại trùng theo id, tối đa 6 bác sĩ.
+    """
+    seen: dict = {}
+    for m in messages:
+        content = getattr(m, "content", None)
+        if not isinstance(content, str) or "doctor_id" not in content:
+            continue
+        try:
+            data = json.loads(content)
+        except Exception:
+            continue
+        docs = data.get("doctors") if isinstance(data, dict) else None
+        if not docs:
+            continue
+        for d in docs:
+            did = d.get("doctor_id")
+            if did and did not in seen:
+                rating = d.get("avg_rating")
+                fee = d.get("fee")
+                seen[did] = {
+                    "id": did,
+                    "name": d.get("name"),
+                    "specialty": d.get("specialties"),
+                    "rating": rating if isinstance(rating, (int, float)) else None,
+                    "fee": fee if isinstance(fee, str) and "Chưa" not in fee else None,
+                    "clinic": d.get("clinic"),
+                }
+    return list(seen.values())[:6]
+
+
+# Intent không phụ thuộc ngữ cảnh hội thoại → vẫn cho phép trả lời mẫu nhanh dù giữa chừng.
+_CONTEXT_FREE_INTENTS = {
+    Intent.GREETING, Intent.PLATFORM_INFO, Intent.LIST_SPECIALTIES, Intent.BOOKING_GUIDE,
+}
+
+
+# ── Phát hiện CẤP CỨU (ưu tiên trước mọi layer — an toàn tính mạng) ──────────────
+_EMERGENCY_PATTERNS = re.compile(
+    r"(đau\s*thắt\s*ngực|đau\s*ngực\s*(dữ dội|trái|nhiều|kéo dài)|"
+    r"khó\s*thở\s*(nặng|dữ dội|nhiều)|vã\s*mồ\s*hôi|nhồi\s*máu|đột\s*quỵ|tai\s*biến|"
+    r"méo\s*miệng|liệt\s*(nửa người|tay|chân|mặt)|co\s*giật|ngất\s*xỉu|bất\s*tỉnh|"
+    r"hôn\s*mê|ngừng\s*thở|tím\s*tái|sốc\s*phản\s*vệ|"
+    r"chảy\s*máu\s*(nhiều|ồ ạt|không cầm|không ngừng)|"
+    r"tự\s*tử|tự\s*sát|ngộ\s*độc\s*nặng)",
+    re.IGNORECASE,
+)
+
+_EMERGENCY_MSG = (
+    "**CẢNH BÁO KHẨN CẤP**\n\n"
+    "Các dấu hiệu bạn mô tả có thể là tình huống **cấp cứu nguy hiểm đến tính mạng** "
+    "(ví dụ nhồi máu cơ tim, đột quỵ...).\n\n"
+    "Hãy **GỌI NGAY 115** hoặc đến phòng cấp cứu bệnh viện gần nhất **ngay lập tức**. "
+    "Tuyệt đối không tự ý dùng thuốc khi chưa có chỉ định của bác sĩ.\n\n"
+    "BookingHealth chỉ hỗ trợ đặt lịch khám thông thường, **không thay thế cấp cứu y tế**."
+)
+
+
+def _detect_emergency(question: str) -> bool:
+    return bool(_EMERGENCY_PATTERNS.search(question or ""))
 
 
 # ── Model Fallback Manager ────────────────────────────────────────────────────
@@ -59,7 +127,7 @@ class ModelFallbackManager:
         self._cooldowns: dict = {}   # model_name → cooldown_until (timestamp)
         self._lock = threading.Lock()
 
-        log.info("🤖 ModelFallbackManager: %d model(s) configured", len(models))
+        log.info("ModelFallbackManager: %d model(s) configured", len(models))
         for i, m in enumerate(models):
             log.info("   [%d] %s%s", i + 1, m, " ← primary" if i == 0 else "")
 
@@ -104,7 +172,7 @@ class ModelFallbackManager:
             next_model = self._models[next_idx]
             self._current_index = next_idx
             log.warning(
-                "🚫 Model [%d] '%s' hết quota! Cooldown %ds. Chuyển sang '%s'.",
+                "Model [%d] '%s' hết quota! Cooldown %ds. Chuyển sang '%s'.",
                 idx + 1, model, self.COOLDOWN_SECONDS, next_model,
             )
 
@@ -152,11 +220,11 @@ class BookingHealthRAG:
 
     def _build_agent(self, model_name: str):
         """(Re)build agent với model mới."""
-        log.info("🔧 Building agent with model: %s", model_name)
+        log.info("Building agent with model: %s", model_name)
         llm = self.manager.build_llm(model_name)
         self.agent = create_react_agent(model=llm, tools=ALL_TOOLS)
         self._current_model = model_name
-        log.info("✅ Agent ready — model=%s, tools=%d", model_name, len(ALL_TOOLS))
+        log.info("Agent ready — model=%s, tools=%d", model_name, len(ALL_TOOLS))
 
     def _build_system_message(self, user_location: dict | None) -> str:
         loc_str = (
@@ -166,6 +234,7 @@ class BookingHealthRAG:
         )
         return SYSTEM_PROMPT.format(
             symptom_map=SYMPTOM_SPECIALTY_MAP,
+            few_shot_examples=get_few_shot_section(),
             current_time=datetime.now().strftime("%d/%m/%Y %H:%M"),
             user_location=loc_str,
         )
@@ -187,8 +256,8 @@ class BookingHealthRAG:
 
             try:
                 response = self.agent.invoke({"messages": messages})
-                last_msg = response["messages"][-1]
-                return last_msg.content
+                msgs = response["messages"]
+                return msgs[-1].content, _extract_doctors(msgs)
 
             except Exception as e:
                 if _is_quota_error(e):
@@ -203,16 +272,18 @@ class BookingHealthRAG:
                     else:
                         return (
                             "⚠️ Tất cả model AI đang bị giới hạn tạm thời. "
-                            "Vui lòng thử lại sau 1 phút."
+                            "Vui lòng thử lại sau 1 phút.",
+                            [],
                         )
                 else:
                     log.error("Agent error (non-quota): %s", e)
                     return (
                         "Xin lỗi, tôi đang gặp sự cố kỹ thuật. "
-                        "Vui lòng thử lại sau hoặc liên hệ hỗ trợ."
+                        "Vui lòng thử lại sau hoặc liên hệ hỗ trợ.",
+                        [],
                     )
 
-        return "Xin lỗi, không thể xử lý yêu cầu lúc này. Vui lòng thử lại."
+        return "Xin lỗi, không thể xử lý yêu cầu lúc này. Vui lòng thử lại.", []
 
     async def _astream_with_fallback(self, messages: list):
         """
@@ -239,7 +310,7 @@ class BookingHealthRAG:
             except Exception as e:
                 if _is_quota_error(e):
                     log.warning(
-                        "⚠️  Stream attempt %d/%d — Model '%s' hết quota.",
+                        "Stream attempt %d/%d — Model '%s' hết quota.",
                         attempt + 1, max_attempts, active_model,
                     )
                     self.manager.mark_quota_exceeded(active_model)
@@ -263,30 +334,49 @@ class BookingHealthRAG:
         question: str,
         chat_history: list | None = None,
         user_location: dict | None = None,
-    ) -> str:
-        """Synchronous chat — Hybrid: Direct Handler → LLM fallback."""
+        user_id: int | None = None,
+    ) -> dict:
+        """Synchronous chat — Hybrid: Direct Handler → LLM fallback.
+
+        Trả về dict {"answer": str, "doctors": [...], "screening_id": int|None}.
+        `screening_id` là id bản ghi nhật ký sàng lọc — frontend gửi kèm khi đánh giá hữu ích.
+        """
+        # ── Layer 0: Chặn CẤP CỨU trước tiên (an toàn tính mạng, không qua LLM/quota) ──
+        if _detect_emergency(question):
+            log.warning("Emergency keywords detected — returning safety warning.")
+            sid = log_screening(question, _EMERGENCY_MSG, specialty=None,
+                                confidence=None, user_id=user_id)
+            return {"answer": _EMERGENCY_MSG, "doctors": [], "screening_id": sid}
+
         # ── Layer 1: Intent classification (< 1ms, không tốn quota) ──────────
-        classified = classify(question)
+        history = [m for m in (chat_history or [])]
+        classified = classify_with_context(question, history)
         log.info(
-            "🎯 Intent: %s (confidence=%.2f) | specialty=%s",
+            "Intent: %s (confidence=%.2f) | specialty=%s",
             classified.intent, classified.confidence, classified.specialty,
         )
 
-        # ── Layer 2: Direct handler nếu confidence cao và không có history phức tạp ──
-        # Chỉ dùng direct handler khi câu hỏi đứng độc lập (không cần context)
+        # ── Layer 2: Direct handler CHỈ cho câu đứng độc lập (turn đầu) hoặc intent
+        #    không cần ngữ cảnh. Câu hỏi NỐI TIẾP (đã có lịch sử) → đẩy xuống LLM agent
+        #    để trả lời theo ngữ cảnh → hội thoại phức tạp, liên tiếp thông minh hơn. ──
         history_len = len(chat_history or [])
-        use_direct = classified.confidence >= 0.75 and (
-            classified.intent not in ("unknown", "check_schedule", "find_nearby")
+        use_direct = (
+            classified.confidence >= 0.75
+            and classified.intent not in ("unknown", "check_schedule", "find_nearby")
+            and (history_len == 0 or classified.intent in _CONTEXT_FREE_INTENTS)
         )
 
         if use_direct:
-            direct_response = handle_direct(classified, question)
-            if direct_response:
-                log.info("⚡ Direct response (no LLM used) for intent: %s", classified.intent)
-                return direct_response
+            direct = handle_direct(classified, question)
+            if direct is not None:
+                text, doctors = direct
+                log.info("Direct response (no LLM used) for intent: %s", classified.intent)
+                sid = log_screening(question, text, classified.specialty,
+                                    classified.confidence, user_id)
+                return {"answer": text, "doctors": doctors, "screening_id": sid}
 
-        # ── Layer 3: Fallback sang LLM Agent cho câu phức tạp ──────────────
-        log.info("🤖 Routing to LLM agent for intent: %s", classified.intent)
+        # ── Layer 3: LLM Agent cho câu phức tạp / nối tiếp (có đủ lịch sử ngữ cảnh) ──
+        log.info("Routing to LLM agent for intent: %s", classified.intent)
         messages = [SystemMessage(content=self._build_system_message(user_location))]
         for msg in (chat_history or []):
             if msg["role"] == "user":
@@ -294,35 +384,63 @@ class BookingHealthRAG:
             else:
                 messages.append(AIMessage(content=msg["content"]))
         messages.append(HumanMessage(content=question))
-        return self._invoke_with_fallback(messages)
+        text, doctors = self._invoke_with_fallback(messages)
+        sid = log_screening(question, text, classified.specialty,
+                            classified.confidence, user_id)
+        return {"answer": text, "doctors": doctors, "screening_id": sid}
 
     async def chat_stream(
         self,
         question: str,
         chat_history: list | None = None,
         user_location: dict | None = None,
+        user_id: int | None = None,
+        screening_out: dict | None = None,
     ) -> AsyncIterator[str]:
-        """Async streaming chat — Hybrid: Direct Handler → LLM fallback."""
-        # ── Layer 1: Intent classification ────────────────────────────────────
-        classified = classify(question)
+        """Async streaming chat — Hybrid: Direct Handler → LLM fallback.
 
-        # ── Layer 2: Direct handler (không stream vì response ngắn) ──────────
-        use_direct = classified.confidence >= 0.75 and (
-            classified.intent not in ("unknown", "check_schedule", "find_nearby")
+        `screening_out`: dict tùy chọn để hàm ghi lại `screening_id` sau khi log xong
+        (vì async generator không return được giá trị). Caller đọc lại sau vòng lặp.
+        """
+        # ── Layer 0: Chặn CẤP CỨU trước tiên (an toàn tính mạng) ──
+        if _detect_emergency(question):
+            for i in range(0, len(_EMERGENCY_MSG), 80):
+                yield _EMERGENCY_MSG[i:i + 80]
+            sid = log_screening(question, _EMERGENCY_MSG, specialty=None,
+                                confidence=None, user_id=user_id)
+            if screening_out is not None:
+                screening_out["screening_id"] = sid
+            return
+
+        # ── Layer 1: Intent classification ────────────────────────────────────
+        history = [m for m in (chat_history or [])]
+        classified = classify_with_context(question, history)
+
+        # ── Layer 2: Direct handler — chỉ cho câu độc lập / intent không cần ngữ cảnh ──
+        history_len = len(chat_history or [])
+        use_direct = (
+            classified.confidence >= 0.75
+            and classified.intent not in ("unknown", "check_schedule", "find_nearby")
+            and (history_len == 0 or classified.intent in _CONTEXT_FREE_INTENTS)
         )
 
         if use_direct:
-            direct_response = handle_direct(classified, question)
-            if direct_response:
+            direct = handle_direct(classified, question)
+            if direct is not None:
+                text, _ = direct
                 log.info("⚡ Direct stream response for intent: %s", classified.intent)
-                # Giả lập stream bằng cách yield từng đoạn nhỏ
+                # Có full text sẵn → ghi log ngay rồi mới giả lập stream từng đoạn nhỏ
+                sid = log_screening(question, text, classified.specialty,
+                                    classified.confidence, user_id)
+                if screening_out is not None:
+                    screening_out["screening_id"] = sid
                 chunk_size = 80
-                for i in range(0, len(direct_response), chunk_size):
-                    yield direct_response[i:i + chunk_size]
+                for i in range(0, len(text), chunk_size):
+                    yield text[i:i + chunk_size]
                 return
 
         # ── Layer 3: LLM Agent streaming ──────────────────────────────────────
-        log.info("🤖 LLM streaming for intent: %s", classified.intent)
+        log.info("LLM streaming for intent: %s", classified.intent)
         messages = [SystemMessage(content=self._build_system_message(user_location))]
         for msg in (chat_history or []):
             if msg["role"] == "user":
@@ -330,8 +448,15 @@ class BookingHealthRAG:
             else:
                 messages.append(AIMessage(content=msg["content"]))
         messages.append(HumanMessage(content=question))
+        # stream_mode="values" → mỗi chunk là snapshot đầy đủ; chunk cuối = câu trả lời cuối.
+        final_text = ""
         async for chunk in self._astream_with_fallback(messages):
+            final_text = chunk
             yield chunk
+        sid = log_screening(question, final_text, classified.specialty,
+                            classified.confidence, user_id)
+        if screening_out is not None:
+            screening_out["screening_id"] = sid
 
 
 # ── Singleton RAG instance ────────────────────────────────────────────────────

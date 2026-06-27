@@ -1,6 +1,7 @@
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, Session
 from contextlib import contextmanager
+from typing import Optional
 from app.config import get_settings
 
 settings = get_settings()
@@ -32,3 +33,15 @@ def execute_query(sql: str, params: dict = None) -> list[dict]:
         result = session.execute(text(sql), params or {})
         columns = result.keys()
         return [dict(zip(columns, row)) for row in result.fetchall()]
+
+
+def execute_write(sql: str, params: dict = None) -> Optional[int]:
+    """Run an INSERT/UPDATE/DELETE, commit, and return a useful id/count.
+
+    - INSERT → trả `lastrowid` (id bản ghi vừa tạo).
+    - UPDATE/DELETE → trả `rowcount` (số dòng bị ảnh hưởng).
+    """
+    with get_db_session() as session:
+        result = session.execute(text(sql), params or {})
+        session.commit()
+        return result.lastrowid or result.rowcount

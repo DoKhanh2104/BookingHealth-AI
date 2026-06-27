@@ -45,12 +45,12 @@ app.include_router(chat_router, prefix="/api")
 # ── Startup ───────────────────────────────────────────────────────────────────
 @app.on_event("startup")
 async def startup_event():
-    log.info("🚀 BookingHealth AI Service starting on port %s", settings.PORT)
+    log.info("BookingHealth AI Service starting on port %s", settings.PORT)
     try:
         get_rag()  # warm-up: init LLM + agent
-        log.info("✅ RAG agent initialized successfully")
+        log.info("RAG agent initialized successfully")
     except Exception as e:
-        log.error("❌ Failed to initialize RAG agent: %s", e)
+        log.error("Failed to initialize RAG agent: %s", e)
 
 
 @app.get("/", include_in_schema=False)

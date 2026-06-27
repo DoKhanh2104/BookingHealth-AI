@@ -4,10 +4,13 @@ Không cần LLM, không tốn quota, phản hồi < 10ms.
 
 Độ chính xác ~80% cho câu đơn giản, còn lại fallback sang LLM.
 """
+import logging
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import List, Optional
+
+log = logging.getLogger(__name__)
 
 
 class Intent(str, Enum):
@@ -38,8 +41,8 @@ class ClassifiedIntent:
 # ── Specialty keywords mapping ─────────────────────────────────────────────────
 SPECIALTY_KEYWORDS = {
     "Răng - Hàm - Mặt": [
-        "răng", "hàm", "mặt", "nha", "răng miệng", "sâu răng", "nhổ răng",
-        "niềng răng", "nha khoa", "viêm nướu", "hôi miệng",
+        "răng", "răng miệng", "sâu răng", "nhổ răng", "niềng răng",
+        "nha khoa", "nha sĩ", "viêm nướu", "hôi miệng", "ê buốt răng", "răng hàm mặt",
     ],
     "Thần kinh": [
         "thần kinh", "đau đầu", "chóng mặt", "đau nửa đầu", "đau đầu",
@@ -58,24 +61,25 @@ SPECIALTY_KEYWORDS = {
         "trẻ sốt", "trẻ ho", "tiêm phòng trẻ", "bé", "con tôi",
     ],
     "Sản phụ khoa": [
-        "sản", "phụ khoa", "phụ nữ", "thai", "mang thai", "kinh nguyệt",
-        "đau bụng kinh", "khám thai", "vô sinh", "phụ", "buồng trứng",
+        "sản khoa", "phụ khoa", "phụ nữ", "mang thai", "kinh nguyệt",
+        "đau bụng kinh", "khám thai", "thai sản", "vô sinh", "buồng trứng",
     ],
     "Tai Mũi Họng": [
-        "tai", "mũi", "họng", "tai mũi họng", "viêm họng", "nghẹt mũi",
-        "viêm xoang", "ù tai", "điếc", "amidan",
+        "tai mũi họng", "viêm họng", "đau họng", "nghẹt mũi", "sổ mũi",
+        "viêm xoang", "ù tai", "đau tai", "điếc", "amidan",
     ],
     "Mắt (Nhãn khoa)": [
         "mắt", "nhãn khoa", "mờ mắt", "đau mắt", "khô mắt",
         "cườm", "cận thị", "viễn thị", "loạn thị", "kính",
     ],
     "Tiêu hóa": [
-        "tiêu hóa", "dạ dày", "đau dạ dày", "trào ngược", "táo bón",
-        "tiêu chảy", "viêm gan", "ruột", "đại tràng", "gan",
+        "tiêu hóa", "dạ dày", "đau dạ dày", "đau bụng", "buồn nôn", "nôn ói",
+        "đầy bụng", "đầy hơi", "ợ hơi", "ợ chua", "khó tiêu", "trào ngược",
+        "táo bón", "tiêu chảy", "viêm gan", "đại tràng",
     ],
     "Cơ xương khớp": [
         "xương khớp", "cơ xương", "đau khớp", "đau lưng", "thoát vị",
-        "loãng xương", "gút", "viêm khớp", "đau vai", "cổ",
+        "loãng xương", "gút", "viêm khớp", "đau vai", "đau vai gáy", "đau cổ",
     ],
     "Chấn thương chỉnh hình": [
         "chấn thương", "gãy xương", "bong gân", "phẫu thuật xương",
@@ -119,9 +123,9 @@ _SPECIALTY_LIST_PATTERNS = re.compile(
 )
 
 _AFFORDABLE_PATTERNS = re.compile(
-    r"(rẻ|giá\s+thấp|phí\s+thấp|tiết\s+kiệm|ít\s+tiền|"
+    r"(rẻ|rẻ\s+nhất|giá\s+thấp|phí\s+thấp|thấp\s+nhất|tiết\s+kiệm|ít\s+tiền|"
     r"chi\s+phí\s+thấp|phí\s+rẻ|giá\s+rẻ|dưới\s+\d|"
-    r"không\s+đắt|hợp\s+túi|giá\s+hợp\s+lý)",
+    r"không\s+đắt|hợp\s+túi|giá\s+hợp\s+lý|bao\s+nhiêu\s+tiền)",
     re.IGNORECASE,
 )
 
@@ -181,18 +185,34 @@ def _extract_fee(text: str) -> Optional[int]:
 
 
 def _extract_specialty(text: str) -> Optional[str]:
-    """Trích xuất chuyên khoa từ câu hỏi."""
+    """Trích xuất chuyên khoa từ câu hỏi.
+    
+    Sử dụng word-boundary matching để tránh false positive.
+    VD: 'bao nhiêu' không match keyword 'nhi'.
+    """
     text_lower = text.lower()
-    best_specialty = None
-    best_score = 0
+    scores = {}
 
     for specialty, keywords in SPECIALTY_KEYWORDS.items():
-        score = sum(1 for kw in keywords if kw in text_lower)
-        if score > best_score:
-            best_score = score
-            best_specialty = specialty
+        score = 0
+        for kw in keywords:
+            # Dùng word boundary để tránh match substring sai
+            # VD: 'nhi' không match trong 'bao nhiêu'
+            pattern = r'(?:^|\s|,|\.)' + re.escape(kw) + r'(?:$|\s|,|\.|\!|\?)'
+            if re.search(pattern, text_lower):
+                score += 1
+        if score:
+            scores[specialty] = score
 
-    return best_specialty if best_score > 0 else None
+    if not scores:
+        return None
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    # Nếu hai chuyên khoa cùng điểm cao nhất -> mơ hồ (nhiều triệu chứng khác nhóm),
+    # trả None để fallback sang LLM (suy luận tốt hơn keyword).
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        return None
+    return ranked[0][0]
 
 
 def _extract_doctor_name(text: str) -> Optional[str]:
@@ -304,5 +324,58 @@ def classify(text: str) -> ClassifiedIntent:
             specialty=specialty,
         )
 
-    # ── Không xác định → fallback LLM ─────────────────────────────────────────
+    # ── Không xác định → fallback LLM ─────────────────────────────────────
     return ClassifiedIntent(intent=Intent.UNKNOWN, confidence=0.0)
+
+
+def _extract_specialty_from_history(chat_history: List[dict]) -> Optional[str]:
+    """
+    Trích xuất chuyên khoa gần nhất từ lịch sử hội thoại.
+    Quét từ tin nhắn gần nhất trở về trước.
+    """
+    if not chat_history:
+        return None
+    # Quét từ cuối lên đầu để lấy specialty gần nhất
+    for msg in reversed(chat_history):
+        content = msg.get("content", "")
+        specialty = _extract_specialty(content)
+        if specialty:
+            return specialty
+    return None
+
+
+def classify_with_context(
+    text: str,
+    chat_history: List[dict] = None,
+) -> ClassifiedIntent:
+    """
+    Phân loại ý định có xét ngữ cảnh từ chat_history.
+    
+    Nếu câu hiện tại không có specialty nhưng chat_history có,
+    sẽ kế thừa specialty từ context trước đó.
+    """
+    result = classify(text)
+    
+    # Nếu đã xác định được specialty → trả về luôn
+    if result.specialty:
+        return result
+    
+    # Nếu intent cần specialty (FIND_AFFORDABLE, FIND_DOCTOR, SYMPTOM_ADVICE)
+    # nhưng chưa có → thử lấy từ chat history
+    needs_specialty = result.intent in (
+        Intent.FIND_AFFORDABLE,
+        Intent.FIND_DOCTOR,
+        Intent.SYMPTOM_ADVICE,
+        Intent.UNKNOWN,
+    )
+    
+    if needs_specialty and chat_history:
+        history_specialty = _extract_specialty_from_history(chat_history)
+        if history_specialty:
+            result.specialty = history_specialty
+            log.info(
+                "📎 Kế thừa specialty '%s' từ chat history",
+                history_specialty,
+            )
+    
+    return result
