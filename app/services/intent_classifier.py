@@ -196,8 +196,6 @@ def _extract_specialty(text: str) -> Optional[str]:
     for specialty, keywords in SPECIALTY_KEYWORDS.items():
         score = 0
         for kw in keywords:
-            # Dùng word boundary để tránh match substring sai
-            # VD: 'nhi' không match trong 'bao nhiêu'
             pattern = r'(?:^|\s|,|\.)' + re.escape(kw) + r'(?:$|\s|,|\.|\!|\?)'
             if re.search(pattern, text_lower):
                 score += 1
@@ -208,8 +206,6 @@ def _extract_specialty(text: str) -> Optional[str]:
         return None
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-    # Nếu hai chuyên khoa cùng điểm cao nhất -> mơ hồ (nhiều triệu chứng khác nhóm),
-    # trả None để fallback sang LLM (suy luận tốt hơn keyword).
     if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
         return None
     return ranked[0][0]
@@ -252,23 +248,23 @@ def classify(text: str) -> ClassifiedIntent:
     """
     t = text.strip()
 
-    # ── Greeting ──────────────────────────────────────────────────────────────
+    # Greeting 
     if _GREETING_PATTERNS.search(t) and len(t) < 50:
         return ClassifiedIntent(intent=Intent.GREETING, confidence=0.95)
 
-    # ── Platform info ──────────────────────────────────────────────────────────
+    # Platform info 
     if _PLATFORM_PATTERNS.search(t):
         return ClassifiedIntent(intent=Intent.PLATFORM_INFO, confidence=0.90)
 
-    # ── Booking guide ──────────────────────────────────────────────────────────
+    # Booking guide 
     if _BOOKING_GUIDE_PATTERNS.search(t):
         return ClassifiedIntent(intent=Intent.BOOKING_GUIDE, confidence=0.90)
 
-    # ── List specialties ───────────────────────────────────────────────────────
+    # List specialties 
     if _SPECIALTY_LIST_PATTERNS.search(t):
         return ClassifiedIntent(intent=Intent.LIST_SPECIALTIES, confidence=0.90)
 
-    # ── Schedule check ─────────────────────────────────────────────────────────
+    # Schedule check 
     if _SCHEDULE_PATTERNS.search(t):
         name = _extract_doctor_name(t)
         return ClassifiedIntent(
@@ -276,7 +272,7 @@ def classify(text: str) -> ClassifiedIntent:
             doctor_name=name,
         )
 
-    # ── Find nearby ────────────────────────────────────────────────────────────
+    # Find nearby 
     if _NEARBY_PATTERNS.search(t):
         location = _extract_location(t)
         return ClassifiedIntent(
@@ -284,7 +280,7 @@ def classify(text: str) -> ClassifiedIntent:
             location_hint=location,
         )
 
-    # ── Doctor by name ─────────────────────────────────────────────────────────
+    # Doctor by name 
     doctor_name = _extract_doctor_name(t)
     if doctor_name and _DOCTOR_NAME_PATTERNS.search(t):
         # Kiểm tra không phải đang tìm kiếm theo chuyên khoa
@@ -294,7 +290,7 @@ def classify(text: str) -> ClassifiedIntent:
                 doctor_name=doctor_name,
             )
 
-    # ── Find affordable ────────────────────────────────────────────────────────
+    # Find affordable 
     if _AFFORDABLE_PATTERNS.search(t):
         specialty = _extract_specialty(t)
         max_fee = _extract_fee(t)
@@ -304,7 +300,7 @@ def classify(text: str) -> ClassifiedIntent:
             max_fee=max_fee,
         )
 
-    # ── Symptom advice ─────────────────────────────────────────────────────────
+    # Symptom advice 
     if _SYMPTOM_PATTERNS.search(t):
         specialty = _extract_specialty(t)
         return ClassifiedIntent(
@@ -312,7 +308,7 @@ def classify(text: str) -> ClassifiedIntent:
             specialty=specialty,
         )
 
-    # ── Find doctor by specialty ───────────────────────────────────────────────
+    # Find doctor by specialty 
     specialty = _extract_specialty(t)
     find_doctor_trigger = re.search(
         r"(tìm|tìm kiếm|cho\s+tôi|gợi\s+ý|đề\s+xuất|bác\s+sĩ|khoa|chuyên\s+khoa)",
@@ -324,7 +320,7 @@ def classify(text: str) -> ClassifiedIntent:
             specialty=specialty,
         )
 
-    # ── Không xác định → fallback LLM ─────────────────────────────────────
+    # Không xác định → fallback LLM 
     return ClassifiedIntent(intent=Intent.UNKNOWN, confidence=0.0)
 
 
@@ -374,7 +370,7 @@ def classify_with_context(
         if history_specialty:
             result.specialty = history_specialty
             log.info(
-                "📎 Kế thừa specialty '%s' từ chat history",
+                "Kế thừa specialty '%s' từ chat history",
                 history_specialty,
             )
     

@@ -84,7 +84,7 @@ _CONTEXT_FREE_INTENTS = {
 }
 
 
-# ── Phát hiện CẤP CỨU (ưu tiên trước mọi layer — an toàn tính mạng) ──────────────
+#  Phát hiện CẤP CỨU (ưu tiên trước mọi layer — an toàn tính mạng) 
 _EMERGENCY_PATTERNS = re.compile(
     r"(đau\s*thắt\s*ngực|đau\s*ngực\s*(dữ dội|trái|nhiều|kéo dài)|"
     r"khó\s*thở\s*(nặng|dữ dội|nhiều)|vã\s*mồ\s*hôi|nhồi\s*máu|đột\s*quỵ|tai\s*biến|"
@@ -109,7 +109,7 @@ def _detect_emergency(question: str) -> bool:
     return bool(_EMERGENCY_PATTERNS.search(question or ""))
 
 
-# ── Model Fallback Manager ────────────────────────────────────────────────────
+# ── Model Fallback Manager 
 
 class ModelFallbackManager:
     """
@@ -153,7 +153,7 @@ class ModelFallbackManager:
             earliest_model = min(self._cooldowns, key=lambda m: self._cooldowns[m])
             wait_time = self._cooldowns[earliest_model] - now
             log.warning(
-                "⏳ Tất cả %d model đang bị rate limit. Chờ %.0fs...",
+                "Tất cả %d model đang bị rate limit. Chờ %.0fs...",
                 len(self._models), wait_time,
             )
             time.sleep(max(1, wait_time))
@@ -191,7 +191,7 @@ class ModelFallbackManager:
         )
 
 
-# ── Singleton Manager ─────────────────────────────────────────────────────────
+#  Singleton Manager 
 _fallback_manager: Optional[ModelFallbackManager] = None
 
 
@@ -205,12 +205,11 @@ def get_fallback_manager() -> ModelFallbackManager:
     return _fallback_manager
 
 
-# ── RAG Agent ─────────────────────────────────────────────────────────────────
+#  RAG Agent 
 
 class BookingHealthRAG:
     """
     ReAct Agent: Gemini + 6 SQL/Geocoding tools.
-    Tự động fallback sang model khác khi hết quota (429).
     """
 
     def __init__(self):
@@ -262,7 +261,7 @@ class BookingHealthRAG:
             except Exception as e:
                 if _is_quota_error(e):
                     log.warning(
-                        "⚠️  Attempt %d/%d — Model '%s' hết quota: %s",
+                        "Attempt %d/%d — Model '%s' hết quota: %s",
                         attempt + 1, max_attempts, active_model, str(e)[:120],
                     )
                     self.manager.mark_quota_exceeded(active_model)
@@ -271,7 +270,7 @@ class BookingHealthRAG:
                         continue
                     else:
                         return (
-                            "⚠️ Tất cả model AI đang bị giới hạn tạm thời. "
+                            "Tất cả model AI đang bị giới hạn tạm thời. "
                             "Vui lòng thử lại sau 1 phút.",
                             [],
                         )
@@ -319,7 +318,7 @@ class BookingHealthRAG:
                         continue
                     else:
                         yield (
-                            "⚠️ Tất cả model AI đang bị giới hạn tạm thời. "
+                            "Tất cả model AI đang bị giới hạn tạm thời. "
                             "Vui lòng thử lại sau 1 phút."
                         )
                 else:
@@ -327,7 +326,7 @@ class BookingHealthRAG:
                     yield "Xin lỗi, đã xảy ra lỗi. Vui lòng thử lại."
                 return
 
-    # ── Public API ────────────────────────────────────────────────────
+    #  Public API 
 
     def chat(
         self,
@@ -341,14 +340,14 @@ class BookingHealthRAG:
         Trả về dict {"answer": str, "doctors": [...], "screening_id": int|None}.
         `screening_id` là id bản ghi nhật ký sàng lọc — frontend gửi kèm khi đánh giá hữu ích.
         """
-        # ── Layer 0: Chặn CẤP CỨU trước tiên (an toàn tính mạng, không qua LLM/quota) ──
+        #  Layer 0: Chặn CẤP CỨU trước tiên (an toàn tính mạng, không qua LLM/quota) 
         if _detect_emergency(question):
             log.warning("Emergency keywords detected — returning safety warning.")
             sid = log_screening(question, _EMERGENCY_MSG, specialty=None,
                                 confidence=None, user_id=user_id)
             return {"answer": _EMERGENCY_MSG, "doctors": [], "screening_id": sid}
 
-        # ── Layer 1: Intent classification (< 1ms, không tốn quota) ──────────
+        #  Layer 1: Intent classification (< 1ms, không tốn quota) 
         history = [m for m in (chat_history or [])]
         classified = classify_with_context(question, history)
         log.info(
@@ -375,7 +374,7 @@ class BookingHealthRAG:
                                     classified.confidence, user_id)
                 return {"answer": text, "doctors": doctors, "screening_id": sid}
 
-        # ── Layer 3: LLM Agent cho câu phức tạp / nối tiếp (có đủ lịch sử ngữ cảnh) ──
+        #  Layer 3: LLM Agent cho câu phức tạp / nối tiếp (có đủ lịch sử ngữ cảnh) 
         log.info("Routing to LLM agent for intent: %s", classified.intent)
         messages = [SystemMessage(content=self._build_system_message(user_location))]
         for msg in (chat_history or []):
@@ -439,7 +438,7 @@ class BookingHealthRAG:
                     yield text[i:i + chunk_size]
                 return
 
-        # ── Layer 3: LLM Agent streaming ──────────────────────────────────────
+        #  Layer 3: LLM Agent streaming 
         log.info("LLM streaming for intent: %s", classified.intent)
         messages = [SystemMessage(content=self._build_system_message(user_location))]
         for msg in (chat_history or []):
@@ -459,7 +458,7 @@ class BookingHealthRAG:
             screening_out["screening_id"] = sid
 
 
-# ── Singleton RAG instance ────────────────────────────────────────────────────
+#  Singleton RAG instance 
 _rag_instance: Optional[BookingHealthRAG] = None
 
 
